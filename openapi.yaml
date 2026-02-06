@@ -1,0 +1,1421 @@
+openapi: 3.1.0
+info:
+  title: RSP-to-rFIMS API Specification
+  version: 0.1.0
+  description: |
+    Proposed API specification for the integration between RTM Service Providers (RSPs) and
+    Canada's RPAS Flight Information Management System (rFIMS) — the centralized drone traffic
+    management platform envisioned by NAV CANADA.
+
+    **This is a community proposal by RPAS Wilco**, based on the NAV CANADA RTM Concept of
+    Operations (ConOps) v1.1. It is not an official NAV CANADA publication. The specification
+    is published as an open reference to support industry alignment and accelerate RSP development
+    within Canada's RTM framework.
+
+    ## Authentication
+
+    All API access requires mutual TLS (mTLS) at the transport layer, plus OAuth2 JWT tokens
+    for operator/pilot identity. See the Security Schemes section for details.
+
+    ## Streaming Endpoints
+
+    Four real-time streaming endpoints (gRPC and WebSocket) are documented in the
+    `x-streaming-endpoints` extension at the bottom of this specification, as they use
+    protocols not natively representable in OpenAPI REST paths.
+  contact:
+    name: RPAS Wilco
+    url: https://rpaswilco.com
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: https://rfims.navcanada.ca
+    description: Speculative production endpoint (not yet operational)
+
+security:
+  - mtls: []
+  - oauth2:
+      - flight-plan:read
+      - flight-plan:write
+
+tags:
+  - name: Flight Plans
+    description: Submit, validate, modify, and manage flight plans through the rFIMS pipeline.
+  - name: Airspace
+    description: Query active airspace elements, restrictions, RTM volumes, and capacity status.
+  - name: Registration Validation
+    description: Validate operator, pilot, and RPA registrations against the Transport Canada Drone Management Portal.
+  - name: Reporting
+    description: Query and submit anomaly reports, incident records, and operational data.
+  - name: SFOC Support
+    description: SORA-based risk assessment tools and SFOC preparation support aligned with Transport Canada AC 903-001.
+
+paths:
+  # ──────────────────────────────────────────────
+  # Flight Plans
+  # ──────────────────────────────────────────────
+  /v1/flight-plans:
+    post:
+      operationId: submitFlightPlan
+      tags: [Flight Plans]
+      summary: Submit flight plan for validation
+      description: |
+        Submits a new flight plan to rFIMS for validation. The system runs a 10-step pipeline:
+        registration, airspace, terrain, obstacle, population, regulatory, weather, conflict,
+        capacity, and priority checks. Returns a validation result with PASS, WARNING, or FAIL
+        per check.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FlightPlanSubmission"
+            example:
+              operator_id: "uuid-operator-001"
+              pilot_certificate: "PC-12345"
+              rpa_registration: "C-ABCD"
+              operation_type: "POINT_TO_POINT"
+              rtm_airspace: "RTM_S"
+              priority: "PUBLIC_SAFETY"
+              waypoints:
+                - sequence: 1
+                  latitude: 45.3225
+                  longitude: -75.6692
+                  altitude_agl: 200
+                  speed: 45
+                  waypoint_type: "TAKEOFF"
+                - sequence: 2
+                  latitude: 45.3975
+                  longitude: -75.6517
+                  altitude_agl: 300
+                  speed: 60
+                  waypoint_type: "ENROUTE"
+                - sequence: 3
+                  latitude: 45.4015
+                  longitude: -75.6450
+                  altitude_agl: 150
+                  speed: 30
+                  waypoint_type: "LANDING"
+              planned_departure: "2026-03-15T14:30:00Z"
+              planned_arrival: "2026-03-15T14:42:00Z"
+      responses:
+        "201":
+          description: Flight plan submitted and validated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FlightPlan"
+              example:
+                id: "fp-uuid-001"
+                status: "VALIDATED"
+                version: 1
+                validation_result:
+                  overall: "PASS"
+                  checks:
+                    - check: "registration"
+                      result: "PASS"
+                    - check: "airspace"
+                      result: "PASS"
+                    - check: "terrain"
+                      result: "PASS"
+                      detail: "Min clearance 85m AGL"
+                    - check: "conflict"
+                      result: "WARNING"
+                      detail: "Advisory: pipeline inspection drone in adjacent RTM-BL volume"
+                conflicts: []
+
+  /v1/flight-plans/{id}:
+    get:
+      operationId: getFlightPlan
+      tags: [Flight Plans]
+      summary: Get flight plan status
+      description: |
+        Retrieves the current state of a flight plan including validation results,
+        departure authorization status, and any active conflicts.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Flight plan identifier
+      responses:
+        "200":
+          description: Flight plan details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FlightPlan"
+              example:
+                id: "fp-uuid-001"
+                status: "AUTHORIZED"
+                version: 1
+                departure_authorization:
+                  authorized_at: "2026-03-15T14:28:00Z"
+                  valid_until: "2026-03-15T14:35:00Z"
+                  conditions:
+                    - "RTM-S volume ACTIVE"
+                    - "Wind within limits"
+
+    put:
+      operationId: modifyFlightPlan
+      tags: [Flight Plans]
+      summary: Modify flight plan
+      description: |
+        Updates an existing flight plan. Triggers re-validation through the full pipeline.
+        Increments the version number. Only allowed for plans in DRAFT, SUBMITTED, or
+        VALIDATED status.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Flight plan identifier
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FlightPlanUpdate"
+            example:
+              waypoints:
+                - sequence: 1
+                  latitude: 45.3225
+                  longitude: -75.6692
+                  altitude_agl: 200
+                  speed: 45
+                  waypoint_type: "TAKEOFF"
+                - sequence: 2
+                  latitude: 45.3900
+                  longitude: -75.6550
+                  altitude_agl: 350
+                  speed: 55
+                  waypoint_type: "ENROUTE"
+                - sequence: 3
+                  latitude: 45.4015
+                  longitude: -75.6450
+                  altitude_agl: 150
+                  speed: 30
+                  waypoint_type: "LANDING"
+              planned_departure: "2026-03-15T14:45:00Z"
+      responses:
+        "200":
+          description: Flight plan updated and re-validated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FlightPlan"
+              example:
+                id: "fp-uuid-001"
+                status: "VALIDATED"
+                version: 2
+                validation_result:
+                  overall: "PASS"
+
+    delete:
+      operationId: cancelFlightPlan
+      tags: [Flight Plans]
+      summary: Cancel flight plan
+      description: |
+        Cancels a flight plan. If the plan was AUTHORIZED, this also releases any reserved
+        airspace capacity and deactivates associated RTM volumes.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Flight plan identifier
+      responses:
+        "200":
+          description: Flight plan cancelled
+          content:
+            application/json:
+              example:
+                id: "fp-uuid-001"
+                status: "CANCELLED"
+                cancelled_at: "2026-03-15T14:20:00Z"
+
+  /v1/flight-plans/{id}/departure:
+    post:
+      operationId: requestDepartureAuthorization
+      tags: [Flight Plans]
+      summary: Request departure authorization
+      description: |
+        Requests departure authorization for a validated flight plan. rFIMS re-validates
+        against live traffic, current weather, and airspace status. Returns AUTHORIZED or
+        DENIED with reasons.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Flight plan identifier
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DepartureRequest"
+            example:
+              pilot_ready: true
+              rpa_status: "PREFLIGHT_COMPLETE"
+              weather_confirmed: true
+      responses:
+        "200":
+          description: Departure authorization result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DepartureAuthorization"
+              example:
+                flight_plan_id: "fp-uuid-001"
+                authorization: "AUTHORIZED"
+                authorized_at: "2026-03-15T14:28:00Z"
+                valid_until: "2026-03-15T14:35:00Z"
+                rtm_volume_activated: true
+                conditions:
+                  - "Depart within 7 minutes"
+                  - "RTM-S corridor ACTIVE"
+                  - "Maintain Network ID broadcast"
+
+  # ──────────────────────────────────────────────
+  # Airspace
+  # ──────────────────────────────────────────────
+  /v1/airspace:
+    get:
+      operationId: queryAirspace
+      tags: [Airspace]
+      summary: Query active airspace elements
+      description: |
+        Returns all active airspace elements intersecting the specified bounding box and time
+        window. Includes classifications, restrictions, RTM volumes, and security perimeters.
+      parameters:
+        - name: bbox
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Bounding box as west,south,east,north
+        - name: time
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: Query time (default: now)
+        - name: type
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/AirspaceElementType"
+          description: "Filter by type: CLASSIFICATION, RESTRICTION, RTM_VOLUME, SECURITY_PERIMETER"
+      responses:
+        "200":
+          description: Matching airspace elements
+          content:
+            application/json:
+              example:
+                elements:
+                  - id: "as-001"
+                    type: "RTM_VOLUME"
+                    rtm_designation: "RTM_S"
+                    is_active: true
+                    max_rpas: 5
+                    current_rpas_count: 1
+                    controlling_authority: "NAV CANADA Ottawa"
+                    required_capabilities:
+                      - "NETWORK_ID"
+                      - "C2_LINK"
+                query_time: "2026-03-15T14:30:00Z"
+
+  /v1/airspace/{id}:
+    get:
+      operationId: getAirspaceElement
+      tags: [Airspace]
+      summary: Get specific airspace element
+      description: |
+        Returns full details of a specific airspace element including geometry, service matrix,
+        capacity status, and activation schedule.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: Airspace element identifier
+      responses:
+        "200":
+          description: Airspace element details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AirspaceElement"
+              example:
+                id: "as-001"
+                type: "RTM_VOLUME"
+                rtm_designation: "RTM_S"
+                geometry:
+                  type: "Polygon"
+                  coordinates: [["..."]]
+                floor_agl: 0
+                ceiling_agl: 400
+                effective_start: "2026-03-15T14:00:00Z"
+                effective_end: "2026-03-15T16:00:00Z"
+                is_active: true
+                services:
+                  rfims_flight_validation: "YES"
+                  rfims_departure_auth: "YES"
+                  rfims_position_tracking: "YES"
+                  rfims_conformance_monitoring: "YES"
+                  rfims_conflict_detection: "YES"
+
+  /v1/airspace/capacity:
+    get:
+      operationId: queryCapacity
+      tags: [Airspace]
+      summary: Query capacity status
+      description: |
+        Returns current RPAS capacity status for airspace volumes in the specified area.
+        Uses H3 hexagonal grid indexing for efficient spatial queries.
+      parameters:
+        - name: bbox
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Bounding box as west,south,east,north
+        - name: resolution
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 9
+          description: H3 resolution (default: 9)
+      responses:
+        "200":
+          description: Capacity status per H3 cell
+          content:
+            application/json:
+              example:
+                cells:
+                  - h3_index: "891f1d48177ffff"
+                    max_rpas: 5
+                    current: 1
+                    available: 4
+                  - h3_index: "891f1d48173ffff"
+                    max_rpas: 3
+                    current: 3
+                    available: 0
+
+  # ──────────────────────────────────────────────
+  # Registration Validation
+  # ──────────────────────────────────────────────
+  /v1/validate/operator/{id}:
+    get:
+      operationId: validateOperator
+      tags: [Registration Validation]
+      summary: Validate operator registration
+      description: |
+        Validates an operator's registration status with Transport Canada. Returns registration
+        details, certification level, and any restrictions.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Operator registration ID
+      responses:
+        "200":
+          description: Operator validation result
+          content:
+            application/json:
+              example:
+                operator_id: "OP-2026-001"
+                status: "VALID"
+                name: "RPAS Wilco Operations Inc."
+                certifications:
+                  - "BASIC"
+                  - "ADVANCED"
+                  - "ROC_PENDING"
+                valid_until: "2027-03-15"
+
+  /v1/validate/pilot/{cert}:
+    get:
+      operationId: validatePilot
+      tags: [Registration Validation]
+      summary: Validate pilot certificate
+      description: |
+        Validates a pilot's certificate against Transport Canada records. Checks certificate
+        type (Basic/Advanced), medical, and currency.
+      parameters:
+        - name: cert
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Pilot certificate number
+      responses:
+        "200":
+          description: Pilot validation result
+          content:
+            application/json:
+              example:
+                certificate: "PC-12345"
+                status: "VALID"
+                type: "ADVANCED"
+                holder: "Jane Smith"
+                medical_valid: true
+                recency_met: true
+                valid_until: "2027-06-30"
+
+  /v1/validate/rpa/{reg}:
+    get:
+      operationId: validateRpa
+      tags: [Registration Validation]
+      summary: Validate RPA registration
+      description: |
+        Validates an RPA's registration. Returns aircraft details, capabilities, and any
+        restrictions or maintenance requirements.
+      parameters:
+        - name: reg
+          in: path
+          required: true
+          schema:
+            type: string
+          description: RPA registration number
+      responses:
+        "200":
+          description: RPA validation result
+          content:
+            application/json:
+              example:
+                registration: "C-ABCD"
+                status: "VALID"
+                make: "DJI"
+                model: "Matrice 350 RTK"
+                mtow_kg: 9.2
+                capabilities:
+                  - "NETWORK_ID"
+                  - "C2_LINK"
+                  - "GPS"
+                  - "BAROMETRIC_ALT"
+                owner: "RPAS Wilco Operations Inc."
+
+  # ──────────────────────────────────────────────
+  # Reporting
+  # ──────────────────────────────────────────────
+  /v1/reports/anomalies:
+    get:
+      operationId: queryAnomalies
+      tags: [Reporting]
+      summary: Query anomaly records
+      description: |
+        Retrieves anomaly records including conflicts, conformance deviations, communication
+        outages, and emergency events. Supports filtering by time range, severity, and type.
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: Start time
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+          description: End time
+        - name: severity
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/AlertSeverity"
+          description: "Filter: ADVISORY, WARNING, ALERT"
+        - name: type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [CONFLICT, CONFORMANCE, COMMS, EMERGENCY]
+          description: "Filter: CONFLICT, CONFORMANCE, COMMS, EMERGENCY"
+      responses:
+        "200":
+          description: Anomaly records
+          content:
+            application/json:
+              example:
+                anomalies:
+                  - id: "an-001"
+                    type: "CONFLICT"
+                    severity: "WARNING"
+                    timestamp: "2026-03-15T14:34:00Z"
+                    flight_a: "fp-uuid-001"
+                    flight_b: "fp-uuid-007"
+                    detail: "Horizontal separation 180m (minimum 200m) at predicted CPA"
+                    resolution: "Re-routing proposal accepted"
+                total: 1
+
+    post:
+      operationId: submitAnomaly
+      tags: [Reporting]
+      summary: Submit anomaly report
+      description: |
+        Allows RSPs to submit anomaly reports to rFIMS for centralized logging and analysis.
+        Immutably recorded for audit purposes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              type: "COMMS"
+              severity: "WARNING"
+              flight_plan_id: "fp-uuid-001"
+              detail: "C2 link signal degradation detected — RSSI below -90 dBm for 8 seconds"
+              timestamp: "2026-03-15T14:36:12Z"
+      responses:
+        "201":
+          description: Anomaly recorded
+          content:
+            application/json:
+              example:
+                id: "an-002"
+                status: "RECORDED"
+                recorded_at: "2026-03-15T14:36:13Z"
+
+  # ──────────────────────────────────────────────
+  # SFOC Support
+  # ──────────────────────────────────────────────
+  /v1/sfoc/template:
+    get:
+      operationId: getSoraTemplate
+      tags: [SFOC Support]
+      summary: Get SORA risk assessment template
+      description: |
+        Returns the current SORA risk assessment template with pre-populated Canadian regulatory
+        references. Includes GRC/ARC calculation matrices and mitigation measures per AC 903-001.
+      responses:
+        "200":
+          description: SORA template
+          content:
+            application/json:
+              example:
+                version: "SORA-2.5-CA"
+                sections:
+                  - id: "conops"
+                    name: "Concept of Operations"
+                    fields:
+                      - "operation_description"
+                      - "airspace_classification"
+                      - "population_density"
+                  - id: "grc"
+                    name: "Ground Risk Class"
+                    fields:
+                      - "max_dimension"
+                      - "kinetic_energy"
+                      - "overflown_area"
+                  - id: "arc"
+                    name: "Air Risk Class"
+                    fields:
+                      - "airspace_encounter_rate"
+                      - "atm_availability"
+                  - id: "mitigations"
+                    name: "Mitigations"
+                    fields:
+                      - "strategic"
+                      - "tactical"
+                      - "containment"
+
+  /v1/sfoc/assessment:
+    post:
+      operationId: submitRiskAssessment
+      tags: [SFOC Support]
+      summary: Submit risk assessment
+      description: |
+        Submits a completed SORA risk assessment for evaluation. rFIMS validates the assessment
+        against current airspace data and returns a risk rating with recommendations.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              operation_type: "POINT_TO_POINT"
+              airspace: "RTM_S"
+              grc:
+                intrinsic: 5
+                mitigated: 3
+              arc:
+                initial: "ARC-c"
+                residual: "ARC-b"
+              mitigations:
+                - type: "strategic"
+                  measure: "Segregated airspace corridor"
+                - type: "tactical"
+                  measure: "Network ID + conformance monitoring"
+      responses:
+        "200":
+          description: Risk assessment result
+          content:
+            application/json:
+              example:
+                assessment_id: "sfoc-001"
+                sail: "IV"
+                recommendation: "ACCEPTABLE"
+                oso_requirements:
+                  - "OSO#01 — Technical design adequate"
+                  - "OSO#05 — C2 link performance adequate"
+                  - "OSO#13 — External services supporting BVLOS"
+
+components:
+  securitySchemes:
+    mtls:
+      type: mutualTLS
+      description: |
+        All service-to-service communication uses mutual TLS authentication. Both the RSP and
+        rFIMS present X.509 certificates, ensuring bidirectional identity verification. This is
+        the foundation of the zero-trust model described in ConOps Section 5.1.
+
+        - RSP and rFIMS both present X.509 certificates during TLS handshake
+        - Certificates issued by a trusted RTM Certificate Authority
+        - Certificate rotation supported without service interruption
+        - Certificate revocation checked via OCSP stapling
+        - All traffic encrypted in transit — no plaintext communication
+
+    oauth2:
+      type: oauth2
+      description: |
+        Operator and pilot authentication uses OAuth2 with JWT tokens. The RSP authenticates its
+        operators/pilots and includes identity claims in the JWT. rFIMS validates the token and
+        enforces authorization based on the operator's certifications and permissions.
+
+        - JWT access tokens with RS256 signing
+        - Token claims include: operator_id, pilot_cert, certifications, rsp_id
+        - Short-lived access tokens (15 min) with refresh token rotation
+      flows:
+        authorizationCode:
+          authorizationUrl: https://rfims.navcanada.ca/oauth2/authorize
+          tokenUrl: https://rfims.navcanada.ca/oauth2/token
+          scopes:
+            flight-plan:read: Read flight plan data
+            flight-plan:write: Submit and modify flight plans
+            departure:request: Request departure authorization
+            stream:position: Access position streaming endpoints
+
+    x509:
+      type: apiKey
+      in: header
+      name: X-RSP-Certificate-Fingerprint
+      description: |
+        Each certified RSP is identified by an X.509 certificate issued by the RTM Certificate
+        Authority. The certificate DN encodes the RSP's identity, certification level, and
+        authorized service region.
+
+        Example certificate DN: CN=rsp-wilco-001, O=RPAS Wilco Inc, OU=RSP-Certified, L=Ottawa, C=CA
+
+  schemas:
+    # ── Enums ──────────────────────────────────
+    FlightPlanStatus:
+      type: string
+      enum:
+        - DRAFT
+        - SUBMITTED
+        - VALIDATED
+        - REJECTED
+        - AUTHORIZED
+        - ACTIVE
+        - COMPLETED
+        - CANCELLED
+
+    OperationType:
+      type: string
+      enum:
+        - HAND_FLOWN_VLOS
+        - POINT_TO_POINT
+        - FIXED_PATH
+        - GRID
+        - SURVEILLANCE
+        - HOLDING
+        - MULTI_RPAS
+
+    RtmAirspace:
+      type: string
+      enum:
+        - RTM_VU
+        - RTM_VC
+        - RTM_BL
+        - RTM_S
+        - RTM_C
+        - RTM_N
+        - RTM_R
+
+    RiskLevel:
+      type: string
+      enum: [LOW, MEDIUM, HIGH]
+
+    Priority:
+      type: string
+      enum: [NORMAL, PUBLIC_SAFETY, EMERGENCY]
+
+    WaypointType:
+      type: string
+      enum: [TAKEOFF, ENROUTE, LOITER, LANDING]
+
+    AirspaceElementType:
+      type: string
+      enum: [CLASSIFICATION, RESTRICTION, RTM_VOLUME, SECURITY_PERIMETER]
+
+    PositionSource:
+      type: string
+      enum: [NETWORK_ID, SURVEILLANCE, NON_COOPERATIVE, FLIGHT_PLAN_PREDICTED]
+
+    AlertSeverity:
+      type: string
+      description: "ADVISORY (>300s to conflict), WARNING (>60s), ALERT (<=60s)"
+      enum: [ADVISORY, WARNING, ALERT]
+
+    ConflictAlertStatus:
+      type: string
+      enum: [ACTIVE, ACKNOWLEDGED, RESOLVED, EXPIRED]
+
+    # ── Core Data Models ───────────────────────
+    FlightPlan:
+      type: object
+      description: |
+        The core data object representing an RPAS flight operation from submission through
+        completion. Tracks status, validation results, and departure authorization.
+      required:
+        - id
+        - version
+        - status
+        - operator_id
+        - pilot_certificate
+        - rpa_registration
+        - operation_type
+        - rtm_airspace
+        - risk_level
+        - planned_departure
+        - planned_arrival
+        - priority
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique flight plan identifier
+        version:
+          type: integer
+          description: Incremented on each modification
+        status:
+          $ref: "#/components/schemas/FlightPlanStatus"
+        operator_id:
+          type: string
+          format: uuid
+          description: Validated against TC DMP
+        pilot_certificate:
+          type: string
+          description: Pilot certificate number
+        rpa_registration:
+          type: string
+          description: RPA registration (e.g. C-ABCD)
+        operation_type:
+          $ref: "#/components/schemas/OperationType"
+        rtm_airspace:
+          $ref: "#/components/schemas/RtmAirspace"
+        risk_level:
+          $ref: "#/components/schemas/RiskLevel"
+        waypoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/Waypoint"
+          description: Sequenced waypoints with times (alternative to operational_volume)
+        operational_volume:
+          $ref: "#/components/schemas/Volume4D"
+          description: 4D volume definition (alternative to waypoints)
+        contingency_volume:
+          $ref: "#/components/schemas/Volume4D"
+          description: Expanded volume for off-nominal operations
+        planned_departure:
+          type: string
+          format: date-time
+          description: Planned departure time (ISO 8601)
+        planned_arrival:
+          type: string
+          format: date-time
+          description: Planned arrival time (ISO 8601)
+        priority:
+          $ref: "#/components/schemas/Priority"
+        sfoc_reference:
+          type: string
+          description: SFOC number if operating under special certificate
+        validation_result:
+          $ref: "#/components/schemas/ValidationResult"
+        conflicts:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConflictAlert"
+          description: Detected conflicts with other operations
+
+    FlightPlanSubmission:
+      type: object
+      description: Request body for submitting a new flight plan.
+      required:
+        - operator_id
+        - pilot_certificate
+        - rpa_registration
+        - operation_type
+        - rtm_airspace
+        - planned_departure
+        - planned_arrival
+      properties:
+        operator_id:
+          type: string
+          format: uuid
+        pilot_certificate:
+          type: string
+        rpa_registration:
+          type: string
+        operation_type:
+          $ref: "#/components/schemas/OperationType"
+        rtm_airspace:
+          $ref: "#/components/schemas/RtmAirspace"
+        priority:
+          $ref: "#/components/schemas/Priority"
+        waypoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/Waypoint"
+        operational_volume:
+          $ref: "#/components/schemas/Volume4D"
+        planned_departure:
+          type: string
+          format: date-time
+        planned_arrival:
+          type: string
+          format: date-time
+        sfoc_reference:
+          type: string
+
+    FlightPlanUpdate:
+      type: object
+      description: Request body for modifying an existing flight plan.
+      properties:
+        waypoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/Waypoint"
+        operational_volume:
+          $ref: "#/components/schemas/Volume4D"
+        planned_departure:
+          type: string
+          format: date-time
+        planned_arrival:
+          type: string
+          format: date-time
+        priority:
+          $ref: "#/components/schemas/Priority"
+
+    Waypoint:
+      type: object
+      description: |
+        A single point along a flight plan route, with altitude, speed, and timing information.
+      required:
+        - sequence
+        - latitude
+        - longitude
+        - altitude_agl
+        - speed
+        - estimated_time
+        - waypoint_type
+      properties:
+        sequence:
+          type: integer
+          description: Order in the route (1-based)
+        latitude:
+          type: number
+          format: double
+          description: WGS84 latitude in decimal degrees
+        longitude:
+          type: number
+          format: double
+          description: WGS84 longitude in decimal degrees
+        altitude_agl:
+          type: number
+          format: float
+          description: Altitude in feet AGL
+        altitude_msl:
+          type: number
+          format: float
+          description: Altitude in feet MSL (computed from terrain model)
+        speed:
+          type: number
+          format: float
+          description: Ground speed in knots
+        estimated_time:
+          type: string
+          format: date-time
+          description: Estimated time at this waypoint
+        waypoint_type:
+          $ref: "#/components/schemas/WaypointType"
+
+    Volume4D:
+      type: object
+      description: |
+        A four-dimensional volume defining a spatial area with altitude bounds and a time window.
+        Used for operational volumes, contingency volumes, and ground risk buffers.
+      required:
+        - geometry
+        - floor_agl
+        - ceiling_agl
+        - time_start
+        - time_end
+      properties:
+        geometry:
+          type: object
+          description: Horizontal boundary as GeoJSON Polygon
+          properties:
+            type:
+              type: string
+              enum: [Polygon]
+            coordinates:
+              type: array
+              items:
+                type: array
+                items:
+                  type: array
+                  items:
+                    type: number
+        floor_agl:
+          type: number
+          format: float
+          description: Lower altitude bound in feet AGL
+        ceiling_agl:
+          type: number
+          format: float
+          description: Upper altitude bound in feet AGL
+        floor_msl:
+          type: number
+          format: float
+          description: Lower altitude bound in feet MSL
+        ceiling_msl:
+          type: number
+          format: float
+          description: Upper altitude bound in feet MSL
+        time_start:
+          type: string
+          format: date-time
+          description: Volume activation time
+        time_end:
+          type: string
+          format: date-time
+          description: Volume deactivation time
+
+    AirspaceElement:
+      type: object
+      description: |
+        Represents a classified airspace volume with RTM designation, activation rules, capacity
+        limits, and the service provision matrix that determines which rFIMS/RSP capabilities
+        are required.
+      required:
+        - id
+        - type
+        - rtm_designation
+        - geometry
+        - floor_agl
+        - ceiling_agl
+        - effective_start
+        - is_active
+        - controlling_authority
+        - services
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique airspace element identifier
+        type:
+          $ref: "#/components/schemas/AirspaceElementType"
+        rtm_designation:
+          $ref: "#/components/schemas/RtmAirspace"
+        geometry:
+          type: object
+          description: Horizontal boundary as GeoJSON Polygon
+          properties:
+            type:
+              type: string
+              enum: [Polygon]
+            coordinates:
+              type: array
+        floor_agl:
+          type: number
+          format: float
+          description: Floor altitude in feet AGL
+        ceiling_agl:
+          type: number
+          format: float
+          description: Ceiling altitude in feet AGL
+        effective_start:
+          type: string
+          format: date-time
+          description: Start of effective period
+        effective_end:
+          type: string
+          format: date-time
+          description: End of effective period (null = permanent)
+        schedule:
+          type: string
+          description: Recurring activation schedule (cron expression)
+        is_active:
+          type: boolean
+          description: Current activation status
+        controlling_authority:
+          type: string
+          description: Authority responsible for this airspace
+        max_rpas:
+          type: integer
+          description: Maximum concurrent RPAS (for capacity-managed volumes)
+        current_rpas_count:
+          type: integer
+          description: Current number of active RPAS
+        required_capabilities:
+          type: array
+          items:
+            type: string
+          description: "e.g. NETWORK_ID, DAA, TRANSPONDER"
+        services:
+          $ref: "#/components/schemas/AirspaceServiceMatrix"
+
+    AirspaceServiceMatrix:
+      type: object
+      description: Service provision requirements per ConOps Section 6.
+      properties:
+        rfims_flight_validation:
+          type: string
+          enum: ["YES", "NO", "OPTIONAL"]
+        rfims_departure_auth:
+          type: string
+          enum: ["YES", "NO", "OPTIONAL"]
+        rfims_position_tracking:
+          type: string
+          enum: ["YES", "NO", "OPTIONAL"]
+        rfims_conformance_monitoring:
+          type: string
+          enum: ["YES", "NO", "OPTIONAL"]
+        rfims_conflict_detection:
+          type: string
+          enum: ["YES", "NO", "OPTIONAL"]
+
+    PositionReport:
+      type: object
+      description: |
+        Real-time position data from an RPA in flight. Combines Network ID, surveillance, and
+        predicted positions for the integrated traffic picture.
+      required:
+        - rpa_id
+        - flight_plan_id
+        - timestamp
+        - source
+        - latitude
+        - longitude
+        - altitude_msl
+        - ground_speed
+        - heading
+      properties:
+        rpa_id:
+          type: string
+          format: uuid
+          description: Aircraft identifier
+        flight_plan_id:
+          type: string
+          format: uuid
+          description: Associated flight plan
+        timestamp:
+          type: string
+          format: date-time
+          description: Position fix time
+        source:
+          $ref: "#/components/schemas/PositionSource"
+        latitude:
+          type: number
+          format: double
+          description: WGS84 latitude
+        longitude:
+          type: number
+          format: double
+          description: WGS84 longitude
+        altitude_msl:
+          type: number
+          format: float
+          description: Altitude in feet MSL
+        altitude_agl:
+          type: number
+          format: float
+          description: Altitude in feet AGL (computed from terrain)
+        ground_speed:
+          type: number
+          format: float
+          description: Ground speed in knots
+        heading:
+          type: number
+          format: float
+          description: True heading in degrees
+        vertical_rate:
+          type: number
+          format: float
+          description: Vertical rate in ft/min
+        accuracy_horizontal:
+          type: number
+          format: float
+          description: Horizontal accuracy in meters (95%)
+        accuracy_vertical:
+          type: number
+          format: float
+          description: Vertical accuracy in meters (95%)
+        predicted_positions:
+          type: array
+          items:
+            type: object
+            properties:
+              lookahead_seconds:
+                type: integer
+              latitude:
+                type: number
+              longitude:
+                type: number
+              altitude_msl:
+                type: number
+          description: Lookahead at 30s, 60s, 120s, 300s
+
+    ConflictAlert:
+      type: object
+      description: |
+        Generated by the rFIMS Dynamic Conflict Detector when predicted trajectories violate
+        separation minimums. Includes severity, time to conflict, and recommended resolution.
+      required:
+        - id
+        - severity
+        - time_to_conflict
+        - flight_a
+        - flight_b
+        - conflict_point
+        - conflict_altitude
+        - horizontal_separation
+        - vertical_separation
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Alert identifier
+        severity:
+          $ref: "#/components/schemas/AlertSeverity"
+        time_to_conflict:
+          type: number
+          description: Seconds until closest point of approach
+        flight_a:
+          type: string
+          format: uuid
+          description: First flight plan involved
+        flight_b:
+          type: string
+          format: uuid
+          description: Second flight (or UNKNOWN for non-cooperative)
+        conflict_point:
+          type: object
+          description: Predicted conflict location (GeoJSON Point)
+          properties:
+            type:
+              type: string
+              enum: [Point]
+            coordinates:
+              type: array
+              items:
+                type: number
+        conflict_altitude:
+          type: number
+          format: float
+          description: Altitude of closest approach in feet MSL
+        horizontal_separation:
+          type: number
+          format: float
+          description: Predicted horizontal separation in meters at CPA
+        vertical_separation:
+          type: number
+          format: float
+          description: Predicted vertical separation in feet at CPA
+        recommended_action:
+          type: object
+          description: Suggested resolution from Dynamic Re-router
+          properties:
+            type:
+              type: string
+              enum: [ALTITUDE_CHANGE, SPEED_CHANGE, ROUTE_CHANGE, HOLD]
+            detail:
+              type: string
+        status:
+          $ref: "#/components/schemas/ConflictAlertStatus"
+
+    ValidationResult:
+      type: object
+      description: Result of the rFIMS 10-step validation pipeline.
+      properties:
+        overall:
+          type: string
+          enum: [PASS, WARNING, FAIL]
+        checks:
+          type: array
+          items:
+            type: object
+            properties:
+              check:
+                type: string
+              result:
+                type: string
+                enum: [PASS, WARNING, FAIL]
+              detail:
+                type: string
+
+    DepartureRequest:
+      type: object
+      description: Request body for departure authorization.
+      required:
+        - pilot_ready
+        - rpa_status
+      properties:
+        pilot_ready:
+          type: boolean
+        rpa_status:
+          type: string
+          enum: [PREFLIGHT_COMPLETE, NOT_READY]
+        weather_confirmed:
+          type: boolean
+
+    DepartureAuthorization:
+      type: object
+      description: Response for departure authorization request.
+      properties:
+        flight_plan_id:
+          type: string
+          format: uuid
+        authorization:
+          type: string
+          enum: [AUTHORIZED, DENIED]
+        authorized_at:
+          type: string
+          format: date-time
+        valid_until:
+          type: string
+          format: date-time
+        rtm_volume_activated:
+          type: boolean
+        conditions:
+          type: array
+          items:
+            type: string
+        denial_reasons:
+          type: array
+          items:
+            type: string
+
+# ──────────────────────────────────────────────────
+# Streaming Endpoints (custom extension)
+# ──────────────────────────────────────────────────
+x-streaming-endpoints:
+  - id: position-stream
+    name: Position & Tracking Stream
+    protocol: gRPC
+    direction: bidirectional
+    description: |
+      Bidirectional stream for real-time position data. RSP sends Network ID and telemetry
+      upstream; rFIMS returns the integrated traffic picture downstream. Position updates
+      expected every 1 second for RTM-S/RTM-C operations.
+    signature: "rpc PositionStream(stream PositionReport) returns (stream TrackingUpdate)"
+    messages:
+      upstream:
+        name: PositionReport
+        fields:
+          - { name: rpa_id, type: string, number: 1 }
+          - { name: flight_plan_id, type: string, number: 2 }
+          - { name: latitude, type: double, number: 3 }
+          - { name: longitude, type: double, number: 4 }
+          - { name: altitude_msl, type: float, number: 5 }
+          - { name: altitude_agl, type: float, number: 6 }
+          - { name: ground_speed, type: float, number: 7 }
+          - { name: heading, type: float, number: 8 }
+          - { name: vertical_rate, type: float, number: 9 }
+          - { name: timestamp, type: "google.protobuf.Timestamp", number: 10 }
+      downstream:
+        name: TrackingUpdate
+        fields:
+          - { name: positions, type: "repeated TrackPosition", number: 1 }
+          - { name: nearby_flight_ids, type: "repeated string", number: 2 }
+
+  - id: alert-stream
+    name: Conflict & Alert Stream
+    protocol: SSE
+    direction: server-push
+    description: |
+      Server-sent events stream for real-time alerts. Delivers conflict alerts, conformance
+      warnings, re-routing proposals, emergency notifications, and system messages. Each event
+      includes a severity level and required acknowledgment flag.
+    endpoint: "GET /v1/streams/alerts?rsp_id={id}"
+    event_types:
+      - conflict_alert
+      - conformance_warning
+      - rerouting_proposal
+      - emergency_notification
+      - system_message
+
+  - id: network-id-stream
+    name: Network ID Forwarding
+    protocol: gRPC
+    direction: client-push
+    description: |
+      Unidirectional stream for forwarding Network ID broadcasts from RPA to rFIMS. The RSP
+      receives raw Network ID data from its connected aircraft and forwards it upstream for
+      integration into the unified traffic picture.
+    signature: "rpc NetworkIdStream(stream NetworkIdReport) returns (stream Ack)"
+    messages:
+      upstream:
+        name: NetworkIdReport
+        fields:
+          - { name: rpa_id, type: string, number: 1 }
+          - { name: operator_id, type: string, number: 2 }
+          - { name: latitude, type: double, number: 3 }
+          - { name: longitude, type: double, number: 4 }
+          - { name: altitude_geodetic, type: float, number: 5 }
+          - { name: speed, type: float, number: 6 }
+          - { name: heading, type: float, number: 7 }
+          - { name: serial_number, type: string, number: 8 }
+          - { name: timestamp, type: "google.protobuf.Timestamp", number: 9 }
+      downstream:
+        name: Ack
+        fields:
+          - { name: status, type: string, number: 1 }
+          - { name: sequence, type: int64, number: 2 }
+
+  - id: message-stream
+    name: Message Distribution
+    protocol: WebSocket
+    direction: bidirectional
+    description: |
+      Bidirectional WebSocket channel for one-to-many message distribution. rFIMS distributes
+      operational messages (NOTAMs, weather updates, system alerts) to connected RSPs. RSPs
+      send acknowledgments and can relay pilot responses.
+    endpoint: "wss://rfims.navcanada.ca/v1/streams/messages"
+    message_types:
+      server_to_client:
+        - DISTRIBUTED_MESSAGE
+        - SYSTEM_ALERT
+        - WEATHER_UPDATE
+      client_to_server:
+        - MESSAGE_ACK
+        - PILOT_RESPONSE
